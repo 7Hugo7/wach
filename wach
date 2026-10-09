@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -eu
+
+STATE_DIR="/Library/Application Support/wach"
+MODE_FILE="$STATE_DIR/mode"
+THERM_FILE="$STATE_DIR/thermal"
+PLIST="/Library/LaunchDaemons/de.hugo.wachd.plist"
+INSTALLED_BIN="/usr/local/bin/wach"
+LABEL="de.hugo.wachd"
+
+HOT_LEVELS="Heavy Trapping Sleeping"
+CRIT_LEVELS="Trapping Sleeping"
+CRIT_SAMPLES=3
+THERM_INTERVAL=60
+
+on_ac() { pmset -g ps | head -1 | grep -q "AC Power"; }
+sleep_disabled() { pmset -g | awk '/SleepDisabled/ {print $2; exit}'; }
+current_mode() { cat "$MODE_FILE" 2>/dev/null || echo aus; }
+ac_sleep_minutes() { pmset -g custom | awk '/^AC Power/,0' | awk '/^ +sleep +/ {print $2; exit}'; }
+
+apply() {
+  local mode="$1" want
+  case "$mode" in
+    akku) want=1 ;;
+    netz) if on_ac; then want=1; else want=0; fi ;;
+    *)    want=0 ;;
+  esac
+
+  [ "$(sleep_disabled)" = "$want" ] || pmset -a disablesleep "$want"
+
+  local want_ac_sleep=10
+  [ "$want" = "1" ] && want_ac_sleep=0
+  if [ "$(ac_sleep_minutes)" != "$want_ac_sleep" ]; then
+    pmset -c sleep "$want_ac_sleep" disksleep "$want_ac_sleep"
+  fi
+}
+
+log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+
+notify() {
+  local uid msg="$1"
+  uid="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+  [ "$uid" -gt 0 ] || return 0
+  launchctl asuser "$uid" osascript -e \
+    "display notification \"$msg\" with title \"wach\" sound name \"Basso\"" >/dev/null 2>&1 || true
+}
+
+thermal_level() {
+  local out level
+  out="$(powermetrics --samplers thermal -n1 -i 200 2>/dev/null || true)"
+  level="$(printf '%s' "$out" | awk -F': ' '/pressure level/ {print $2; exit}')"
+  printf '%s' "${level:-unbekannt}"
+}
+
+in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+thermal_check() {
+  local level prev streak
+  level="$(thermal_level)"
+  prev="$(awk '{print $1}' "$THERM_FILE" 2>/dev/null || echo unbekannt)"
+  streak="$(awk '{print $2+0}' "$THERM_FILE" 2>/dev/null || echo 0)"
+
+  if in_list "$level" "$CRIT_LEVELS"; then
+    streak=$((streak + 1))
+  else
+    streak=0
+  fi
+  printf '%s %s %s\n' "$level" "$streak" "$(date '+%Y-%m-%dT%H:%M:%S')" > "$THERM_FILE"
+
+  [ "$level" = "$prev" ] || log "Thermik: $prev -> $level"
+
+  [ "$(current_mode)" = "aus" ] && return 0
+
+  if [ "$streak" -ge "$CRIT_SAMPLES" ]; then
+    log "Thermik kritisch ($level, $streak Messungen). wach wird abgeschaltet."
+    printf 'aus\n' > "$MODE_FILE"
+    apply aus
+    notify "Zu heiss ($level). Schlaf wieder freigegeben. Mit 'wach netz' neu starten, wenn er abgekuehlt ist."
+  elif in_list "$level" "$HOT_LEVELS" && [ "$level" != "$prev" ]; then
+    notify "Thermik: $level. Wird heiss. Deckel auf oder Last runter."
+  fi
+}
+
+if [ "${1:-}" = "--daemon" ]; then
+  [ "$(id -u)" -eq 0 ] || { echo "wach --daemon muss als root laufen" >&2; exit 1; }
+  ticks=0
+  while true; do
+    apply "$(current_mode)"
+    if [ $((ticks % (THERM_INTERVAL / 5))) -eq 0 ]; then
+      thermal_check
+    fi
+    ticks=$((ticks + 1))
+    sleep 5
+  done
+fi
+
+status() {
+  local mode ac disabled ac_sleep
+  mode="$(current_mode)"
+  if on_ac; then ac="Netzteil"; else ac="Akku"; fi
+  disabled="$(sleep_disabled)"
+  ac_sleep="$(ac_sleep_minutes)"
+
+  case "$mode" in
+    netz) echo "Modus:  netz  : Deckel zu haelt wach, solange das Netzteil steckt" ;;
+    akku) echo "Modus:  akku  : Deckel zu haelt wach, auch ohne Netzteil" ;;
+    *)    echo "Modus:  aus   : normales Schlafverhalten" ;;
+  esac
+  echo "Strom:  $ac"
+  if [ "${disabled:-0}" = "1" ]; then
+    echo "Jetzt:  wach (Deckel zu schlaeft nicht ein)"
+  else
+    echo "Jetzt:  schlaeft normal ein"
+  fi
+  echo "        Idle-Sleep am Netzteil: ${ac_sleep:-?} min (0 = nie)"
+
+  if [ -s "$THERM_FILE" ]; then
+    echo "Thermik: $(awk '{print $1" (gemessen "$3")"}' "$THERM_FILE")"
+  fi
+
+  if [ ! -f "$PLIST" ]; then
+    echo
+    echo "Hinweis: Daemon nicht installiert. 'wach install' ausfuehren, sonst schaltet"
+    echo "         beim Ziehen des Kabels nichts zurueck."
+  fi
+}
+
+set_mode() {
+  local mode="$1"
+  [ -f "$PLIST" ] || { echo "Daemon fehlt. Erst 'wach install' ausfuehren." >&2; exit 1; }
+  printf '%s\n' "$mode" > "$MODE_FILE" 2>/dev/null || sudo tee "$MODE_FILE" >/dev/null <<<"$mode"
+  sleep 6
+  status
+}
+
+install_daemon() {
+  echo "Richte den wach-Daemon ein. sudo fragt gleich nach dem Passwort."
+  sudo mkdir -p "$STATE_DIR" /usr/local/bin /Library/LaunchDaemons
+  sudo cp "$0" "$INSTALLED_BIN"
+  sudo chown root:wheel "$INSTALLED_BIN"
+  sudo chmod 755 "$INSTALLED_BIN"
+
+  sudo touch "$MODE_FILE"
+  sudo chown "$(id -u):$(id -g)" "$MODE_FILE"
+  sudo chmod 644 "$MODE_FILE"
+  [ -s "$MODE_FILE" ] || printf 'aus\n' > "$MODE_FILE"
+
+  sudo tee "$PLIST" >/dev/null <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$INSTALLED_BIN</string>
+		<string>--daemon</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/var/log/wachd.log</string>
+</dict>
+</plist>
+PLIST_EOF
+  sudo chown root:wheel "$PLIST"
+  sudo chmod 644 "$PLIST"
+
+  sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+  sudo launchctl bootstrap system "$PLIST"
+  echo "Daemon laeuft. Jetzt z. B.: wach netz"
+}
+
+uninstall_daemon() {
+  sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+  sudo rm -f "$PLIST" "$INSTALLED_BIN"
+  sudo pmset -a disablesleep 0
+  sudo pmset -c sleep 10 disksleep 10
+  sudo rm -rf "$STATE_DIR"
+  echo "Daemon entfernt, Schlafverhalten zurueckgesetzt."
+}
+
+case "${1:-status}" in
+  --apply-once)  [ "$(id -u)" -eq 0 ] || { echo "braucht root" >&2; exit 1; }; apply "$(current_mode)" ;;
+  temp)
+    [ "$(id -u)" -eq 0 ] || exec sudo "$0" temp
+    echo "Thermal pressure: $(thermal_level)"
+    if [ -s "$THERM_FILE" ]; then
+      awk '{print "Zuletzt vom Daemon: "$1" um "$3", kritische Messungen in Folge: "$2}' "$THERM_FILE"
+    fi
+    ;;
+  netz|ac)       set_mode netz ;;
+  akku|battery)  set_mode akku ;;
+  aus|off)       set_mode aus ;;
+  status|"")     status ;;
+  install)       install_daemon ;;
+  uninstall)     uninstall_daemon ;;
+  *)
+    echo "Aufruf: wach [netz|akku|aus|status|install|uninstall]" >&2
+    exit 1
+    ;;
+esac
