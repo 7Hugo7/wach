@@ -13,3 +13,15 @@ wach uninstall   Daemon entfernen
 ```
 
 Bei dauerhaft kritischer Temperatur schaltet der Daemon automatisch auf `aus`.
+
+## Menüleiste
+
+`menubar/` enthält eine kleine AppKit-App: Icon oben in der Leiste, Status
+(wach/schläft, Strom, Thermik) und Umschalten zwischen netz / akku / aus.
+Sie schreibt nur die Modusdatei, `pmset` schaltet weiter der Daemon.
+
+```
+menubar/build.sh            baut, installiert und startet ~/Applications/Wach.app
+```
+
+Autostart: im Menü „Beim Anmelden starten“ anhaken (legt einen LaunchAgent an).
