@@ -1,6 +1,6 @@
 # wach
 
-Haelt einen Mac bei geschlossenem Deckel wach. macOS, bash.
+Hält einen Mac bei geschlossenem Deckel wach. macOS, bash.
 
 ```
 wach install     Daemon einrichten (sudo, einmalig)
