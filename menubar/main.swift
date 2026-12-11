@@ -15,9 +15,9 @@ enum Mode: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .netz: return "Netz — wach, solange das Netzteil steckt"
-        case .akku: return "Akku — wach, auch ohne Netzteil"
-        case .aus:  return "Aus — normales Schlafverhalten"
+        case .netz: return "Netz: wach, solange das Netzteil steckt"
+        case .akku: return "Akku: wach, auch ohne Netzteil"
+        case .aus:  return "Aus: normales Schlafverhalten"
         }
     }
 
@@ -72,6 +72,40 @@ func readSnapshot() -> Snapshot {
                     daemonInstalled: FileManager.default.fileExists(atPath: daemonPlist))
 }
 
+/// Kopfbereich als eigene View: normal lesbar statt grau wie deaktivierte Menuepunkte.
+func headerItem(title: String, rows: [(String, String)]) -> NSMenuItem {
+    let font = NSFont.menuFont(ofSize: 0)
+    let titleLabel = NSTextField(labelWithString: title)
+    titleLabel.font = NSFont.boldSystemFont(ofSize: font.pointSize)
+
+    let grid = NSGridView(views: rows.map { key, value in
+        let k = NSTextField(labelWithString: key)
+        k.font = font
+        k.textColor = .secondaryLabelColor
+        let v = NSTextField(labelWithString: value)
+        v.font = font
+        v.textColor = .labelColor
+        return [k, v]
+    })
+    grid.columnSpacing = 14
+    grid.rowSpacing = 3
+
+    let stack = NSStackView(views: rows.isEmpty ? [titleLabel] : [titleLabel, grid])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 6
+    stack.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 14)
+    // Erst layouten, dann messen; etwas Luft rechts, sonst schneidet das Menue den
+    // laengsten Wert an der Kante ab.
+    stack.layoutSubtreeIfNeeded()
+    let size = stack.fittingSize
+    stack.frame = NSRect(x: 0, y: 0, width: max(ceil(size.width) + 8, 250), height: ceil(size.height))
+
+    let item = NSMenuItem()
+    item.view = stack
+    return item
+}
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
@@ -79,6 +113,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
+        menu.autoenablesItems = false
         item.menu = menu
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
@@ -107,18 +142,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func buildMenu(_ s: Snapshot) {
         menu.removeAllItems()
 
-        func info(_ text: String) {
-            let i = NSMenuItem(title: text, action: nil, keyEquivalent: "")
-            i.isEnabled = false
-            menu.addItem(i)
-        }
-
-        info(s.sleepDisabled ? "Jetzt: wach — Deckel zu schläft nicht ein" : "Jetzt: schläft normal ein")
-        info("Strom: \(s.onAC ? "Netzteil" : "Akku")")
-        if let t = s.thermal { info("Thermik: \(t)") }
-        if !s.daemonInstalled {
-            info("⚠︎ Daemon fehlt — im Terminal: wach install")
-        }
+        var rows: [(String, String)] = [("Strom", s.onAC ? "Netzteil" : "Akku")]
+        if let t = s.thermal { rows.append(("Thermik", t)) }
+        if !s.daemonInstalled { rows.append(("⚠︎ Daemon fehlt", "im Terminal: wach install")) }
+        menu.addItem(headerItem(title: s.sleepDisabled ? "Wach, auch mit Deckel zu" : "Schläft normal ein",
+                                rows: rows))
         menu.addItem(.separator())
 
         for (idx, m) in Mode.allCases.enumerated() {
