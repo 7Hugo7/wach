@@ -22,6 +22,7 @@ Braucht `scrcpy` (`brew install scrcpy`). Das Tablet muss USB-Debugging an haben
 ```
 wach tablet          Bildschirm spiegeln
 wach tablet wlan     einmalig am Kabel: aufs WLAN umstellen, Adresse merken
+wach tablet kabel    zurück aufs Kabel (WLAN-Adresse bleibt gemerkt)
 wach tablet aus      Spiegelung beenden
 wach tablet status   verbundene Geräte zeigen
 

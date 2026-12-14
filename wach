@@ -356,6 +356,22 @@ tablet_wlan() {
   echo "Gemerkt. Kabel kann jetzt ab."
 }
 
+# Zurueck aufs Kabel: WLAN-Verbindungen trennen und ueber USB spiegeln. Die gemerkte
+# Adresse bleibt: zieht man das Kabel spaeter, verbindet "wach tablet" wieder per WLAN.
+tablet_kabel() {
+  local adb usb addr
+  adb="$(tool adb)" || { echo "adb fehlt. Installieren: brew install android-platform-tools" >&2; exit 1; }
+  usb="$(tablet_devices | grep -v ':' | head -1 || true)"
+  [ -n "$usb" ] || { echo "Kein Tablet am Kabel." >&2; exit 1; }
+
+  echo "Stelle auf Kabel um: $usb"
+  tablet_stop || true
+  tablet_devices | grep ':' | while read -r addr; do
+    "$adb" disconnect "$addr" >/dev/null 2>&1 || true
+  done
+  tablet_start -s "$usb"
+}
+
 tablet_status() {
   local devs saved
   devs="$(tablet_devices)"
@@ -388,10 +404,11 @@ tablet() {
   case "${1:-}" in
     ""|an|start)   tablet_connect ;;
     wlan|wifi)     tablet_wlan ;;
+    kabel|usb)     tablet_kabel ;;
     aus|stop)      if tablet_stop; then echo "Spiegelung beendet."; else echo "Spiegelt gerade nicht."; fi ;;
     status)        tablet_status ;;
     setze|set)     shift; tablet_set "$@" ;;
-    *)             echo "Aufruf: wach tablet [wlan|aus|status|setze]" >&2; exit 1 ;;
+    *)             echo "Aufruf: wach tablet [wlan|kabel|aus|status|setze]" >&2; exit 1 ;;
   esac
 }
 

@@ -79,6 +79,7 @@ struct Snapshot {
     var thermal: String?
     var daemonInstalled: Bool
     var tablet: Tablet?
+    var tabletOnCable: Bool   // haengt (auch) am Kabel
     var mirroring: Bool
 }
 
@@ -104,8 +105,9 @@ func tool(_ name: String) -> String? {
 }
 
 /// Erstes angeschlossenes Android-Geraet; ein per WLAN verbundenes hat Vorrang.
-func readTablet() -> Tablet? {
-    guard let adb = tool("adb") else { return nil }
+/// Dazu, ob eines am Kabel haengt: dann laesst sich zwischen beiden umschalten.
+func readTablet() -> (Tablet?, Bool) {
+    guard let adb = tool("adb") else { return (nil, false) }
     let lines = run(adb, ["devices", "-l"]).split(separator: "\n").dropFirst()
     var found: [Tablet] = []
     for line in lines {
@@ -114,7 +116,7 @@ func readTablet() -> Tablet? {
         let model = fields.first { $0.hasPrefix("model:") }?.dropFirst("model:".count)
         found.append(Tablet(id: fields[0], model: model.map(String.init)))
     }
-    return found.first(where: { $0.wireless }) ?? found.first
+    return (found.first(where: { $0.wireless }) ?? found.first, found.contains { !$0.wireless })
 }
 
 func isMirroring() -> Bool {
@@ -138,9 +140,10 @@ func readSnapshot() -> Snapshot {
     let thermal = (try? String(contentsOfFile: thermFile, encoding: .utf8))?
         .split(separator: " ").first.map(String.init)
 
+    let (tablet, onCable) = readTablet()
     return Snapshot(mode: mode, onAC: onAC, sleepDisabled: sleepDisabled, thermal: thermal,
                     daemonInstalled: FileManager.default.fileExists(atPath: daemonPlist),
-                    tablet: readTablet(), mirroring: isMirroring())
+                    tablet: tablet, tabletOnCable: onCable, mirroring: isMirroring())
 }
 
 /// Kopfbereich als eigene View: normal lesbar statt grau wie deaktivierte Menuepunkte.
@@ -274,6 +277,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(wlan)
         }
 
+        // Per WLAN verbunden, aber auch am Kabel: zurueckschalten anbieten.
+        if let t = s.tablet, t.wireless, s.tabletOnCable {
+            let kabel = NSMenuItem(title: "Auf Kabel umstellen", action: #selector(tabletKabel), keyEquivalent: "")
+            kabel.target = self
+            kabel.image = NSImage(systemSymbolName: "cable.connector", accessibilityDescription: nil)
+            kabel.isEnabled = wachThere
+            menu.addItem(kabel)
+        }
+
         let conf = readConf()
         let settings = NSMenuItem(title: "Einstellungen", action: nil, keyEquivalent: "")
         settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
@@ -349,6 +361,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func tabletStart() { wach(["tablet"]) }
     @objc func tabletStop()  { wach(["tablet", "aus"]) }
     @objc func tabletWlan()  { wach(["tablet", "wlan"], then: 12) }
+    @objc func tabletKabel() { wach(["tablet", "kabel"], then: 6) }
 
     @objc func pick(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }
