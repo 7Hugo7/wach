@@ -30,12 +30,56 @@ enum Mode: String, CaseIterable {
     }
 }
 
+// Mitgeliefert im Bundle (build.sh), sonst die installierte Fassung.
+let wachBin = Bundle.main.path(forResource: "wach", ofType: nil) ?? "/usr/local/bin/wach"
+let tabletConf = NSHomeDirectory() + "/Library/Application Support/wach/tablet-settings"
+
+/// Eine Einstellung im Tablet-Menue: ein Schluessel und die Werte zur Auswahl.
+struct Setting {
+    let key: String
+    let title: String
+    let fallback: String
+    let choices: [(value: String, label: String)]
+}
+
+let tabletSettings: [Setting] = [
+    Setting(key: "ton", title: "Ton", fallback: "aus",
+            choices: [("an", "Ton übertragen"), ("aus", "Ohne Ton")]),
+    Setting(key: "groesse", title: "Auflösung", fallback: "1280",
+            choices: [("1280", "bis 1280 px"), ("1920", "bis 1920 px"), ("0", "unskaliert")]),
+    Setting(key: "fps", title: "Bildrate", fallback: "60",
+            choices: [("30", "30 fps"), ("60", "60 fps")]),
+    Setting(key: "bitrate", title: "Qualität", fallback: "16M",
+            choices: [("8M", "8 Mbit/s"), ("16M", "16 Mbit/s"), ("32M", "32 Mbit/s")]),
+    Setting(key: "tabletschirm", title: "Tablet-Display", fallback: "an",
+            choices: [("an", "bleibt an"), ("aus", "aus beim Spiegeln")]),
+]
+
+func readConf() -> [String: String] {
+    guard let text = try? String(contentsOfFile: tabletConf, encoding: .utf8) else { return [:] }
+    var out: [String: String] = [:]
+    for line in text.split(separator: "\n") {
+        let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
+        if parts.count == 2 { out[parts[0]] = parts[1] }
+    }
+    return out
+}
+
+struct Tablet {
+    var id: String        // Seriennummer oder ip:port
+    var model: String?    // z. B. SM_P613
+    var wireless: Bool { id.contains(":") }
+    var label: String { (model?.replacingOccurrences(of: "_", with: " ") ?? id) + (wireless ? " (WLAN)" : " (USB)") }
+}
+
 struct Snapshot {
     var mode: Mode
     var onAC: Bool
     var sleepDisabled: Bool
     var thermal: String?
     var daemonInstalled: Bool
+    var tablet: Tablet?
+    var mirroring: Bool
 }
 
 func run(_ path: String, _ args: [String]) -> String {
@@ -49,6 +93,32 @@ func run(_ path: String, _ args: [String]) -> String {
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return String(decoding: data, as: UTF8.self)
+}
+
+/// Die App erbt den PATH des Finders, dort fehlt /opt/homebrew/bin: absolut suchen.
+func tool(_ name: String) -> String? {
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] where FileManager.default.isExecutableFile(atPath: dir + "/" + name) {
+        return dir + "/" + name
+    }
+    return nil
+}
+
+/// Erstes angeschlossenes Android-Geraet; ein per WLAN verbundenes hat Vorrang.
+func readTablet() -> Tablet? {
+    guard let adb = tool("adb") else { return nil }
+    let lines = run(adb, ["devices", "-l"]).split(separator: "\n").dropFirst()
+    var found: [Tablet] = []
+    for line in lines {
+        let fields = line.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        guard fields.count >= 2, fields[1] == "device" else { continue }
+        let model = fields.first { $0.hasPrefix("model:") }?.dropFirst("model:".count)
+        found.append(Tablet(id: fields[0], model: model.map(String.init)))
+    }
+    return found.first(where: { $0.wireless }) ?? found.first
+}
+
+func isMirroring() -> Bool {
+    !run("/usr/bin/pgrep", ["-x", "scrcpy"]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 }
 
 func readSnapshot() -> Snapshot {
@@ -69,7 +139,8 @@ func readSnapshot() -> Snapshot {
         .split(separator: " ").first.map(String.init)
 
     return Snapshot(mode: mode, onAC: onAC, sleepDisabled: sleepDisabled, thermal: thermal,
-                    daemonInstalled: FileManager.default.fileExists(atPath: daemonPlist))
+                    daemonInstalled: FileManager.default.fileExists(atPath: daemonPlist),
+                    tablet: readTablet(), mirroring: isMirroring())
 }
 
 /// Kopfbereich als eigene View: normal lesbar statt grau wie deaktivierte Menuepunkte.
@@ -158,6 +229,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             i.isEnabled = s.daemonInstalled
             menu.addItem(i)
         }
+
+        menu.addItem(.separator())
+        addTabletItems(s)
         menu.addItem(.separator())
 
         let login = NSMenuItem(title: "Beim Anmelden starten", action: #selector(toggleLogin), keyEquivalent: "")
@@ -168,6 +242,113 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quit = NSMenuItem(title: "Beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
+
+    func addTabletItems(_ s: Snapshot) {
+        let head = NSMenuItem(title: s.tablet.map { "Tablet: " + $0.label } ?? "Tablet: keines verbunden",
+                              action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        menu.addItem(head)
+
+        let wachThere = FileManager.default.isExecutableFile(atPath: wachBin)
+
+        if s.mirroring {
+            let stop = NSMenuItem(title: "Spiegeln beenden", action: #selector(tabletStop), keyEquivalent: "")
+            stop.target = self
+            stop.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
+            menu.addItem(stop)
+        } else {
+            let start = NSMenuItem(title: "Bildschirm spiegeln", action: #selector(tabletStart), keyEquivalent: "t")
+            start.target = self
+            start.image = NSImage(systemSymbolName: "ipad.and.arrow.forward", accessibilityDescription: nil)
+            // Ohne Geraet lohnt der Versuch nur, wenn eine WLAN-Adresse gemerkt ist.
+            start.isEnabled = wachThere && (s.tablet != nil || tabletRemembered)
+            menu.addItem(start)
+        }
+
+        // Umstellen geht nur am Kabel: scrcpy liest die IP vom angeschlossenen Geraet.
+        if let t = s.tablet, !t.wireless {
+            let wlan = NSMenuItem(title: "Auf WLAN umstellen", action: #selector(tabletWlan), keyEquivalent: "")
+            wlan.target = self
+            wlan.image = NSImage(systemSymbolName: "wifi", accessibilityDescription: nil)
+            wlan.isEnabled = wachThere
+            menu.addItem(wlan)
+        }
+
+        let conf = readConf()
+        let settings = NSMenuItem(title: "Einstellungen", action: nil, keyEquivalent: "")
+        settings.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+        let sub = NSMenu()
+        for setting in tabletSettings {
+            let current = conf[setting.key] ?? setting.fallback
+            let group = NSMenuItem(title: setting.title, action: nil, keyEquivalent: "")
+            group.isEnabled = false
+            sub.addItem(group)
+            for choice in setting.choices {
+                let i = NSMenuItem(title: "   " + choice.label, action: #selector(tabletSet(_:)), keyEquivalent: "")
+                i.target = self
+                i.representedObject = [setting.key, choice.value]
+                i.state = choice.value == current ? .on : .off
+                i.isEnabled = wachThere
+                sub.addItem(i)
+            }
+            if setting.key != tabletSettings.last?.key { sub.addItem(.separator()) }
+        }
+        settings.submenu = sub
+        settings.isEnabled = wachThere
+        menu.addItem(settings)
+
+        if !wachThere {
+            let hint = NSMenuItem(title: "wach ist nicht installiert", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
+    }
+
+    var tabletRemembered: Bool {
+        FileManager.default.fileExists(atPath:
+            NSHomeDirectory() + "/Library/Application Support/wach/tablet")
+    }
+
+    /// Ruft das wach-Skript auf, damit die Logik an einer Stelle bleibt.
+    func wach(_ args: [String], then delay: TimeInterval = 2) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: wachBin)
+        p.arguments = args
+        let err = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = err
+        // Schlaegt der Aufruf fehl, das auch zeigen: sonst passiert beim Klick einfach nichts.
+        p.terminationHandler = { proc in
+            guard proc.terminationStatus != 0 else { return }
+            let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                let a = NSAlert()
+                a.messageText = "Tablet: hat nicht geklappt"
+                a.informativeText = msg.isEmpty ? "wach \(args.joined(separator: " ")) ist fehlgeschlagen." : msg
+                NSApp.activate(ignoringOtherApps: true)
+                a.runModal()
+            }
+        }
+        do { try p.run() } catch {
+            let a = NSAlert()
+            a.messageText = "wach nicht gefunden"
+            a.informativeText = "\(wachBin) fehlt. Im Terminal: wach install"
+            a.runModal()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refresh() }
+    }
+
+    @objc func tabletSet(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        // Laeuft gerade eine Spiegelung, startet wach sie neu; das dauert einen Moment.
+        wach(["tablet", "setze", pair[0], pair[1]], then: isMirroring() ? 8 : 1)
+    }
+
+    @objc func tabletStart() { wach(["tablet"]) }
+    @objc func tabletStop()  { wach(["tablet", "aus"]) }
+    @objc func tabletWlan()  { wach(["tablet", "wlan"], then: 12) }
 
     @objc func pick(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }

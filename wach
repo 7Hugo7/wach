@@ -183,6 +183,218 @@ uninstall_daemon() {
   echo "Daemon entfernt, Schlafverhalten zurueckgesetzt."
 }
 
+# --- Tablet spiegeln (scrcpy) ------------------------------------------------
+# Laeuft als Benutzer, nicht im Daemon. Merkt sich die WLAN-Adresse des Tablets,
+# damit spaeter ein Klick reicht, auch ohne Kabel.
+
+TABLET_FILE="$HOME/Library/Application Support/wach/tablet"
+TABLET_LOG="$HOME/Library/Logs/wach-tablet.log"
+# Bild statt Ton, gedrosselt: fuer ein Tablet als Zweitschirm reicht das und
+# spart Funk und Akku. Anders gewuenscht: WACH_SCRCPY_ARGS setzen.
+TABLET_CONF="$HOME/Library/Application Support/wach/tablet-settings"
+
+# Voreinstellungen. Liegen als schluessel=wert in TABLET_CONF, die Menueleiste
+# schreibt sie ueber "wach tablet setze". WACH_SCRCPY_ARGS sticht alles.
+tablet_conf() {
+  local key="$1" fallback="$2" val
+  val="$(awk -F= -v k="$key" '$1 == k {print $2; exit}' "$TABLET_CONF" 2>/dev/null || true)"
+  printf '%s' "${val:-$fallback}"
+}
+
+tablet_conf_set() {
+  local key="$1" val="$2" tmp
+  mkdir -p "$(dirname "$TABLET_CONF")"
+  touch "$TABLET_CONF"
+  tmp="$(mktemp)"
+  awk -F= -v k="$key" '$1 != k' "$TABLET_CONF" > "$tmp"
+  printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$TABLET_CONF"
+}
+
+# Baut die scrcpy-Argumente aus den Einstellungen.
+tablet_args() {
+  if [ -n "${WACH_SCRCPY_ARGS:-}" ]; then printf '%s' "$WACH_SCRCPY_ARGS"; return 0; fi
+  local out=""
+  [ "$(tablet_conf ton aus)" = "aus" ] && out="$out --no-audio"
+  local groesse; groesse="$(tablet_conf groesse 1280)"
+  [ "$groesse" != "0" ] && out="$out --max-size=$groesse"
+  out="$out --max-fps=$(tablet_conf fps 60)"
+  out="$out --video-bit-rate=$(tablet_conf bitrate 16M)"
+  [ "$(tablet_conf tabletschirm an)" = "aus" ] && out="$out --turn-screen-off"
+  printf '%s' "${out# }"
+}
+
+# Werkzeug im PATH oder an den ueblichen Homebrew-Orten finden. Die Menueleisten-App
+# erbt den PATH des Finders, dort fehlt /opt/homebrew/bin.
+tool() {
+  local name="$1" dir p
+  if p="$(command -v "$name" 2>/dev/null)"; then printf '%s' "$p"; return 0; fi
+  for dir in /opt/homebrew/bin /usr/local/bin; do
+    [ -x "$dir/$name" ] && { printf '%s' "$dir/$name"; return 0; }
+  done
+  return 1
+}
+
+tablet_devices() {
+  local adb
+  adb="$(tool adb)" || return 0
+  "$adb" devices 2>/dev/null | awk 'NR>1 && $2 == "device" {print $1}'
+}
+
+# Bevorzugt ein schon per WLAN verbundenes Geraet (Adresse enthaelt ":"), sonst USB.
+tablet_target() {
+  local devs wlan
+  devs="$(tablet_devices)"
+  # Achtung: der Status einer Pipeline ist der von "head", nicht der von "grep" --
+  # das Ergebnis also einfangen statt auf den Rueckgabewert zu bauen.
+  wlan="$(printf '%s\n' "$devs" | grep ':' | head -1 || true)"
+  if [ -n "$wlan" ]; then printf '%s' "$wlan"; return 0; fi
+  printf '%s\n' "$devs" | grep -v '^$' | head -1
+}
+
+tablet_saved() { cat "$TABLET_FILE" 2>/dev/null; }
+
+tablet_mirroring() { pgrep -x scrcpy >/dev/null 2>&1; }
+
+# pkill kehrt sofort zurueck, scrcpy braucht aber einen Moment. Erst warten,
+# bis es wirklich weg ist -- sonst haelt der naechste Start sich fuer ueberfluessig.
+tablet_stop() {
+  tablet_mirroring || return 1
+  pkill -x scrcpy 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    tablet_mirroring || return 0
+    sleep 0.5
+  done
+  return 0
+}
+
+tablet_start() {
+  local scrcpy
+  scrcpy="$(tool scrcpy)" || { echo "scrcpy fehlt. Installieren: brew install scrcpy" >&2; exit 1; }
+  mkdir -p "$(dirname "$TABLET_LOG")"
+  local args; args="$(tablet_args)"
+  # shellcheck disable=SC2086 -- args soll in Woerter zerfallen
+  nohup "$scrcpy" "$@" $args --stay-awake --window-title "Tablet" >>"$TABLET_LOG" 2>&1 &
+  disown 2>/dev/null || true
+}
+
+# WLAN-Adresse des Tablets. IPv4, wenn es eine hat; sonst die Link-Local-IPv6.
+# Reine IPv6-Netze (z. B. der iPhone-Hotspot) vergeben keine IPv4, und die globale
+# IPv6 wechselt mit jedem Hotspot-Start. Die Link-Local bleibt im selben Netz gleich.
+tablet_wifi_addr() {
+  local adb="$1" serial="$2" v4 ll iface
+  v4="$("$adb" -s "$serial" shell ip -f inet addr show wlan0 2>/dev/null \
+        | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')"
+  if [ -n "$v4" ]; then printf '%s:5555' "$v4"; return 0; fi
+  ll="$("$adb" -s "$serial" shell ip -6 addr show wlan0 2>/dev/null \
+        | awk '/inet6 fe80/ {sub(/\/.*/, "", $2); print $2; exit}')"
+  [ -n "$ll" ] || return 1
+  iface="$(route -n get -inet6 default 2>/dev/null | awk '/interface:/ {print $2; exit}')"
+  printf '[%s%%%s]:5555' "$ll" "${iface:-en0}"
+}
+
+# adb connect mit Geduld: adbd braucht nach "tcpip" einen Moment. Und ein adb-Server,
+# der vor einem Netzwechsel gestartet wurde, findet manchmal keinen Weg mehr ins
+# neue Netz ("No route to host") -- dann einmal neu starten.
+tablet_adb_connect() {
+  local adb="$1" addr="$2" round i
+  for round in 1 2; do
+    for i in 1 2 3 4 5; do
+      "$adb" connect "$addr" 2>&1 | grep -qE '^(connected|already connected)' && return 0
+      sleep 1
+    done
+    [ "$round" = 1 ] || break
+    "$adb" kill-server >/dev/null 2>&1 || true
+    "$adb" start-server >/dev/null 2>&1 || true
+  done
+  return 1
+}
+
+tablet_connect() {
+  if tablet_mirroring; then echo "Spiegelt schon. Fenster liegt hinter den anderen."; return 0; fi
+
+  local target saved adb
+  target="$(tablet_target || true)"
+
+  # Kein Geraet da, aber eine gemerkte WLAN-Adresse: dort anklopfen.
+  if [ -z "$target" ] && saved="$(tablet_saved)" && [ -n "$saved" ]; then
+    adb="$(tool adb)" || true
+    [ -n "${adb:-}" ] && tablet_adb_connect "$adb" "$saved" || true
+    target="$(tablet_target || true)"
+  fi
+
+  if [ -z "$target" ]; then
+    echo "Kein Tablet gefunden. Per USB anstecken, oder einmal 'wach tablet wlan'." >&2
+    exit 1
+  fi
+
+  tablet_start -s "$target"
+  echo "Spiegele $target."
+}
+
+tablet_wlan() {
+  local adb usb addr
+  adb="$(tool adb)" || { echo "adb fehlt. Installieren: brew install android-platform-tools" >&2; exit 1; }
+  usb="$(tablet_devices | grep -v ':' | head -1 || true)"
+  [ -n "$usb" ] || { echo "Dafuer muss das Tablet einmal per USB haengen." >&2; exit 1; }
+  addr="$(tablet_wifi_addr "$adb" "$usb")" \
+    || { echo "Tablet hat keine WLAN-Adresse. Haengt es im selben WLAN wie der Mac?" >&2; exit 1; }
+
+  # Nicht scrcpy --tcpip: das kennt nur IPv4 und scheitert im iPhone-Hotspot.
+  echo "Stelle $usb auf WLAN um: $addr"
+  tablet_stop || true
+  "$adb" -s "$usb" tcpip 5555 >/dev/null
+  if ! tablet_adb_connect "$adb" "$addr"; then
+    echo "Verbindung zu $addr klappt nicht. Mac und Tablet im selben WLAN?" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$TABLET_FILE")"
+  printf '%s\n' "$addr" > "$TABLET_FILE"
+  tablet_start -s "$addr"
+  echo "Gemerkt. Kabel kann jetzt ab."
+}
+
+tablet_status() {
+  local devs saved
+  devs="$(tablet_devices)"
+  if [ -n "$devs" ]; then
+    echo "Geraete:"
+    printf '%s\n' "$devs" | sed 's/^/        /'
+  else
+    echo "Geraete: keines verbunden"
+  fi
+  saved="$(tablet_saved || true)"
+  [ -n "$saved" ] && echo "WLAN:   $saved (gemerkt)"
+  if tablet_mirroring; then echo "Jetzt:  spiegelt"; else echo "Jetzt:  spiegelt nicht"; fi
+  echo "Bild:   $(tablet_args)"
+}
+
+# Einstellung aendern. Laeuft gerade eine Spiegelung, neu starten, damit es wirkt.
+tablet_set() {
+  local key="${1:-}" val="${2:-}"
+  case "$key" in
+    ton|groesse|fps|bitrate|tabletschirm) ;;
+    *) echo "Aufruf: wach tablet setze [ton|groesse|fps|bitrate|tabletschirm] <wert>" >&2; exit 1 ;;
+  esac
+  [ -n "$val" ] || { echo "Wert fehlt." >&2; exit 1; }
+  tablet_conf_set "$key" "$val"
+  echo "$key=$val"
+  if tablet_stop; then tablet_connect; fi
+}
+
+tablet() {
+  case "${1:-}" in
+    ""|an|start)   tablet_connect ;;
+    wlan|wifi)     tablet_wlan ;;
+    aus|stop)      if tablet_stop; then echo "Spiegelung beendet."; else echo "Spiegelt gerade nicht."; fi ;;
+    status)        tablet_status ;;
+    setze|set)     shift; tablet_set "$@" ;;
+    *)             echo "Aufruf: wach tablet [wlan|aus|status|setze]" >&2; exit 1 ;;
+  esac
+}
+
 case "${1:-status}" in
   --apply-once)  [ "$(id -u)" -eq 0 ] || { echo "braucht root" >&2; exit 1; }; apply "$(current_mode)" ;;
   temp)
@@ -196,10 +408,11 @@ case "${1:-status}" in
   akku|battery)  set_mode akku ;;
   aus|off)       set_mode aus ;;
   status|"")     status ;;
+  tablet)        shift; tablet "$@" ;;
   install)       install_daemon ;;
   uninstall)     uninstall_daemon ;;
   *)
-    echo "Aufruf: wach [netz|akku|aus|status|install|uninstall]" >&2
+    echo "Aufruf: wach [netz|akku|aus|status|tablet|install|uninstall]" >&2
     exit 1
     ;;
 esac

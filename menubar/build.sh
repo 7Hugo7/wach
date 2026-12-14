@@ -26,6 +26,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Das Skript mitliefern: die Tablet-Befehle laufen als Benutzer und sollen nicht
+# davon abhaengen, ob /usr/local/bin/wach (gehoert root) gerade aktuell ist.
+mkdir -p "$APP/Contents/Resources"
+cp ../wach "$APP/Contents/Resources/wach"
+chmod 755 "$APP/Contents/Resources/wach"
+
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
 mkdir -p "$HOME/Applications"
